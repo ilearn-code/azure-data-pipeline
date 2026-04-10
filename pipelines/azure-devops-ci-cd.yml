@@ -1,0 +1,259 @@
+# Azure DevOps CI/CD Pipeline for Terraform
+# Triggers on any push to main branch
+# Stages: Plan → Approval → Apply → Notification
+
+trigger:
+  - main
+
+# Don't run pipeline on pull request (optional)
+pr: none
+
+variables:
+  terraformVersion: '1.5.0'
+  workingDirectory: '$(System.DefaultWorkingDirectory)/terraform/environments/dev'
+  backendResourceGroup: 'rg-terraform-state'
+  backendStorageAccount: 'stterraformstatedev'
+  backendContainer: 'tfstate'
+  backendKey: 'dev.terraform.tfstate'
+
+stages:
+  # ============================================================================
+  # Stage 1: PLAN - Initialize and plan Terraform changes
+  # ============================================================================
+  - stage: Plan
+    displayName: 'Terraform Plan - Dev'
+    jobs:
+      - job: TerraformPlan
+        displayName: 'Initialize, Validate, and Plan Infrastructure'
+        pool:
+          vmImage: 'ubuntu-latest'
+        
+        steps:
+          # Step 1: Checkout source code
+          - checkout: self
+            displayName: 'Checkout Repository'
+            clean: true
+            fetchDepth: 0
+
+          # Step 2: Install specific Terraform version
+          - task: TerraformInstaller@0
+            displayName: 'Install Terraform $(terraformVersion)'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          # Step 3: Initialize Terraform
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              command: 'init'
+              workingDirectory: $(workingDirectory)
+              backendServiceArm: 'AzureRM-Connection'
+              backendAzureRmResourceGroupName: $(backendResourceGroup)
+              backendAzureRmStorageAccountName: $(backendStorageAccount)
+              backendAzureRmContainerName: $(backendContainer)
+              backendAzureRmKey: $(backendKey)
+
+          # Step 4: Format check
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Format Check'
+            inputs:
+              command: 'validate'
+              workingDirectory: $(workingDirectory)
+            continueOnError: true
+
+          # Step 5: Validate Terraform syntax and configuration
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Validate'
+            inputs:
+              command: 'validate'
+              workingDirectory: $(workingDirectory)
+
+          # Step 6: Create Terraform plan
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Plan'
+            inputs:
+              command: 'plan'
+              workingDirectory: $(workingDirectory)
+              commandOptions: '-out=tfplan -input=false'
+              environmentServiceNameAzureRM: 'AzureRM-Connection'
+
+          # Step 7: Display plan summary
+          - script: |
+              echo "=== Terraform Plan Summary ==="
+              terraform show -no-color tfplan | head -100
+            workingDirectory: $(workingDirectory)
+            displayName: 'Show Plan (First 100 Lines)'
+            condition: succeeded()
+
+          # Step 8: Publish plan artifact for approval/apply stage
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Terraform Plan Artifact'
+            inputs:
+              pathToPublish: '$(workingDirectory)'
+              artifactName: 'terraform-plan'
+              publishLocation: 'Container'
+            condition: succeeded()
+
+          # Step 9: Create summary of changes
+          - script: |
+              echo "##[section]Terraform Plan Completed Successfully"
+              echo "##[command]Review the plan in approve stage before apply"
+            displayName: 'Plan Summary'
+            condition: succeeded()
+
+  # ============================================================================
+  # Stage 2: APPROVAL - Manual approval before applying changes
+  # ============================================================================
+  - stage: Approval
+    displayName: 'Manual Approval'
+    dependsOn: Plan
+    condition: succeeded()
+    
+    jobs:
+      - job: waitForValidation
+        displayName: 'Wait for Code Review and Approval'
+        pool: server
+        timeoutInMinutes: 1440  # 24 hours timeout
+        
+        steps:
+          - task: ManualValidation@0
+            displayName: 'Review & Approve Terraform Plan'
+            inputs:
+              notifyUsers: 'your-email@company.com'
+              instructions: |
+                Please review the Terraform plan changes:
+                
+                1. Check the published plan artifact
+                2. Verify all changes are expected
+                3. Confirm resource names and configurations
+                4. Approve to proceed with apply
+                
+                Changes will be applied to DEVELOPMENT environment.
+              onTimeout: 'reject'
+
+  # ============================================================================
+  # Stage 3: APPLY - Apply approved Terraform changes
+  # ============================================================================
+  - stage: Apply
+    displayName: 'Terraform Apply - Dev'
+    dependsOn: Approval
+    condition: succeeded()
+    
+    jobs:
+      - job: TerraformApply
+        displayName: 'Apply Infrastructure Changes'
+        pool:
+          vmImage: 'ubuntu-latest'
+        
+        steps:
+          # Step 1: Checkout source code again
+          - checkout: self
+            displayName: 'Checkout Repository'
+            clean: true
+
+          # Step 2: Install Terraform
+          - task: TerraformInstaller@0
+            displayName: 'Install Terraform $(terraformVersion)'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          # Step 3: Download the plan artifact
+          - task: DownloadBuildArtifacts@0
+            displayName: 'Download Terraform Plan Artifact'
+            inputs:
+              artifactName: 'terraform-plan'
+              downloadPath: '$(Pipeline.Workspace)'
+
+          # Step 4: Initialize Terraform again
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init (for Apply)'
+            inputs:
+              command: 'init'
+              workingDirectory: $(workingDirectory)
+              backendServiceArm: 'AzureRM-Connection'
+              backendAzureRmResourceGroupName: $(backendResourceGroup)
+              backendAzureRmStorageAccountName: $(backendStorageAccount)
+              backendAzureRmContainerName: $(backendContainer)
+              backendAzureRmKey: $(backendKey)
+
+          # Step 5: Apply Terraform plan
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Apply'
+            inputs:
+              command: 'apply'
+              workingDirectory: $(workingDirectory)
+              commandOptions: '-auto-approve -no-color tfplan'
+              environmentServiceNameAzureRM: 'AzureRM-Connection'
+
+          # Step 6: Display outputs
+          - script: |
+              echo "=== Terraform Outputs ==="
+              terraform output
+            workingDirectory: $(workingDirectory)
+            displayName: 'Show Terraform Outputs'
+            condition: succeeded()
+
+          # Step 7: Log state information (for debugging)
+          - script: |
+              echo "=== Terraform State ==="
+              terraform state list
+            workingDirectory: $(workingDirectory)
+            displayName: 'List Terraform State Resources'
+            condition: succeeded()
+
+  # ============================================================================
+  # Stage 4: NOTIFICATION - Final status notification
+  # ============================================================================
+  - stage: Notification
+    displayName: 'Pipeline Notification'
+    dependsOn:
+      - Apply
+    condition: always()
+    
+    jobs:
+      - job: NotifyCompletion
+        displayName: 'Send Completion Notification'
+        pool:
+          vmImage: 'ubuntu-latest'
+        
+        steps:
+          - script: |
+              echo "##[section]Pipeline Execution Summary"
+              echo "Pipeline: $(System.DefinitionName)"
+              echo "Build ID: $(Build.BuildId)"
+              echo "Branch: $(Build.SourceBranch)"
+              echo "Commit: $(Build.SourceVersion)"
+              echo "Status: $(Agent.JobStatus)"
+            displayName: 'Success Summary'
+            condition: succeeded()
+
+          - script: |
+              echo "##[error]Pipeline failed or was cancelled"
+              echo "Review logs above for details"
+            displayName: 'Failure Notice'
+            condition: failed()
+
+          # Optional: Send email notification
+          # - task: SendEmail@1
+          #   displayName: 'Send Email Notification'
+          #   inputs:
+          #     to: 'team@company.com'
+          #     subject: 'Terraform Deployment Complete: $(Build.DefinitionName)'
+          #     message: 'Deployment $(Build.BuildId) has completed'
+
+---
+# OPTIONAL: Add this section for additional environments
+
+# Example for production pipeline with stricter controls:
+# trigger:
+#   - main
+# 
+# variables:
+#   ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+#     environment: 'prod'
+#     terraformDir: 'terraform/environments/prod'
+#     requiresMultipleApprovals: true
+#   ${{ else }}:
+#     environment: 'dev'
+#     terraformDir: 'terraform/environments/dev'
+#     requiresMultipleApprovals: false

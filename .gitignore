@@ -1,0 +1,57 @@
+# Terraform .gitignore
+# Prevent committing sensitive files to Git
+
+# Terraform files
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfstate
+terraform.tfstate.backup
+crash.log
+crash.*.log
+
+# Sentinel files
+.sentinel/
+
+# Override files
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Plan files
+*.tfplan
+tfplan
+tfplan.json
+
+# Temporary files
+*.tmp
+.DS_Store
+.env
+.vscode/
+*.swp
+*.swo
+*~
+
+# Log files
+*.log
+terraform.log
+tfplan.log
+
+# Variable files with potential secrets
+terraform.tfvars
+terraform.tfvars.json
+!example.tfvars
+
+# IDE files
+.idea/
+*.iml
+*.sublime-project
+*.sublime-workspace
+
+# OS files
+Thumbs.db
+.cache/
+
+# Terraform Cloud/Enterprise files
+.terraform.lock.hcl
